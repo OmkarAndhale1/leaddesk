@@ -69,7 +69,7 @@ describe("Phase 4: CSV export & formula injection protection", () => {
   it("outputs header row when exporting zero matching leads", () => {
     const emptyCsv = buildLeadsCsv([]);
     expect(emptyCsv).toBe(
-      "ID,Full Name,Company,Email,Phone,Budget,Status,Submissions,Latest Message,First Submitted (UTC),Last Submitted (UTC),Created (UTC),Updated (UTC)"
+      "ID,Full Name,Company,Email,Phone,Budget,Status,Submissions,Latest Message,First Submitted (UTC),Last Submitted (UTC),Created (UTC),Updated (UTC)\r\n"
     );
   });
 
