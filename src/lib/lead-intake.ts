@@ -39,11 +39,13 @@ export interface LeadIntakeResponse {
  */
 export async function parseJsonWithSizeLimit(
   request: Request,
-  maxBytes = MAX_LEAD_BODY_BYTES
+  maxBytes = MAX_LEAD_BODY_BYTES,
+  options: { allowEmpty?: boolean } = {}
 ): Promise<
   | { ok: true; data: Record<string, unknown> }
   | { ok: false; status: number; code: string; error: string }
 > {
+  const allowEmpty = options.allowEmpty ?? false;
   const contentType = request.headers.get("content-type") ?? "";
   if (!contentType.toLowerCase().includes("application/json")) {
     return {
@@ -68,6 +70,9 @@ export async function parseJsonWithSizeLimit(
   }
 
   if (!request.body) {
+    if (allowEmpty) {
+      return { ok: true, data: {} };
+    }
     return {
       ok: false,
       status: 400,
@@ -108,6 +113,9 @@ export async function parseJsonWithSizeLimit(
   }
 
   if (totalBytes === 0) {
+    if (allowEmpty) {
+      return { ok: true, data: {} };
+    }
     return {
       ok: false,
       status: 400,

@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import { requireAdminApiAuth } from "@/lib/admin-auth-server";
 import {
   fetchLeadDetail,
@@ -7,6 +7,7 @@ import {
 import { parseJsonWithSizeLimit } from "@/lib/lead-intake";
 import { getSupabaseAdminClient } from "@/lib/supabase-admin";
 import { updateLeadStatusSchema, uuidSchema } from "@/lib/validation";
+import { dispatchDueWebhooks } from "@/lib/webhook-worker-server";
 
 const NO_STORE_HEADERS = {
   "Cache-Control": "no-store",
@@ -77,6 +78,22 @@ export async function PATCH(
     }
 
     const detail = await fetchLeadDetail(supabase, idCheck.data);
+
+    // Best-effort fast-path delivery after response finishes. Durable retries
+    // and crash recovery remain handled by POST /api/cron/webhooks.
+    if (result.webhook_event_id && process.env.QUALIFIED_WEBHOOK_URL?.trim()) {
+      const eventId = result.webhook_event_id;
+      after(async () => {
+        try {
+          await dispatchDueWebhooks({ batchSize: 1, eventId });
+        } catch (err) {
+          console.error(
+            "[api/admin/leads/[id]/status] Best-effort webhook dispatch failed:",
+            err instanceof Error ? err.name : "unknown_error"
+          );
+        }
+      });
+    }
 
     return NextResponse.json(
       {
