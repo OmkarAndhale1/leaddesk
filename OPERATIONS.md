@@ -11,7 +11,11 @@ LeadDesk has two automated backend workflows:
 1. **Qualified Lead Webhook** — When an admin marks a lead as **Qualified**, LeadDesk saves a notification event (`lead.qualified`) inside the database in the same step. That notification is sent to your external CRM, Slack/Zapier webhook, or automation tool as a JSON `POST` request.
 2. **Daily Summary Report** — A protected report endpoint (`GET` or `POST /api/cron/daily`) that summarizes **yesterday's** leads and status changes in **India Standard Time (`Asia/Kolkata`)**.
 
-> **Important:** After a lead is qualified, LeadDesk attempts an **immediate best-effort delivery** right after saving the status. **Scheduled retries and daily reports do NOT run automatically until you configure an external scheduler** (such as Vercel Cron, GitHub Actions, or an uptime/cron service) to call the protected endpoints below.
+> **Current production setup (`https://leaddesk-jet.vercel.app`):** After a lead is qualified, LeadDesk attempts an **immediate best-effort delivery** right after saving the status. **Both schedulers are configured:**
+> - **Daily Summary Report (Vercel Cron):** `GET /api/cron/daily`, schedule `30 3 * * *` (`03:30 UTC`, `09:00 AM IST` window). Manually verified (`200` authorized, `401` unauthenticated); the **first automatic daily execution remains pending verification**.
+> - **Webhook Retry Worker (cron-job.org):** `POST /api/cron/webhooks`, every **5 minutes** (verified returning `HTTP 200`, with live webhook delivery verified `HTTP 200`).
+>
+> *(For a fresh self-hosted copy, scheduled retries and daily reports will not run automatically until you configure those schedulers.)*
 
 ---
 

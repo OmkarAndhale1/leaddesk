@@ -36,16 +36,178 @@ This document maps every original **Cybersync Technologies Software Development 
 
 ## Part 3: Security Bug Hunt & Corrected Login Design
 
-The original insecure login pattern evaluated during the assessment exhibits the following critical vulnerabilities, and here is how LeadDesk corrects each one:
+> **Framework note:** The live LeadDesk application is built with **Next.js 16 App Router + Supabase PostgreSQL** (it does **not** use Express). Below is the audit and standalone corrected version of the **assignment's supplied Express login example**, followed by how the actual LeadDesk codebase enforces the same controls.
 
-| Original Insecure Pattern | Security Risk | How LeadDesk Fixes It |
-|---|---|---|
-| **Plaintext password comparison** (`password === process.env.ADMIN_PASSWORD` or `===` string compare) | Credential exposure in memory/configs and timing side-channel leaks. | Stores only a colon-delimited `scrypt:<N>:<r>:<p>:<saltHex>:<keyHex>` hash in `ADMIN_PASSWORD_HASH`; verifies via bounded Node.js `crypto.scrypt` (`maxmem=128 MB`) and `timingSafeEqual` ([password.ts](file:///c:/Users/OMKAR%20ANDHALE/Downloads/leaddesk/leaddesk/src/lib/password.ts)). |
-| **Unsafe cookie handling** (predictable/static cookie values, missing `HttpOnly`, missing `Secure`, permissive `SameSite`) | XSS cookie theft, plaintext network interception, session forgery, CSRF. | Generates 32-byte random opaque tokens stored only as SHA-256 hashes in `admin_sessions`; cookie set with `HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure` in production ([auth.ts](file:///c:/Users/OMKAR%20ANDHALE/Downloads/leaddesk/leaddesk/src/lib/auth.ts)). |
-| **Missing secure session management** (no expiry, no server-side revocation, trusting client-side route guards) | Stolen sessions stay valid indefinitely; logout only clears browser cookie. | Enforces DB-backed `expires_at` (`1–168h`), `revoked_at` revocation on logout, throttled `last_seen_at`, and mandatory server-side verification on every `/api/admin/**` route ([admin-auth-server.ts](file:///c:/Users/OMKAR%20ANDHALE/Downloads/leaddesk/leaddesk/src/lib/admin-auth-server.ts)). |
-| **CSRF exposure** (relying solely on cookies for mutations) | Cross-site requests can change lead statuses or log admins out. | Dual CSRF defense: strict `Origin`/`Referer` verification (exact `localhost`/`127.0.0.1` exceptions only) plus constant-time `x-csrf-token` header validation on every mutation and logout. |
-| **Information leakage & error exposure** (revealing stack traces, DB errors, env var names, or password format details) | Aids attackers in reconnaissance and credential guessing. | Generic `Invalid credentials.` on 401, safe error payloads without DB internals or secret values, `Cache-Control: no-store`, and `poweredByHeader: false` + HTTP security headers in [next.config.ts](file:///c:/Users/OMKAR%20ANDHALE/Downloads/leaddesk/leaddesk/next.config.ts). |
-| **Missing rate limiting** (unlimited login attempts) | Enables online brute-force password attacks. | DB-backed sliding-window limiter (`check_rate_limit()`) caps logins to 5 attempts per 15 minutes per HMAC-hashed trusted client IP, returning HTTP `429` with `Retry-After`. |
+### Original Vulnerable Express Example (Supplied by Assignment)
+
+```js
+app.post('/api/login', async (req, res) => {
+  const user = await db.users.findOne({ email: req.body.email, password: req.body.password });
+  if (user) {
+    res.cookie('auth', user._id);
+    return res.json({ ok: true, user });
+  }
+  res.json({ ok: false, error: 'Wrong password for ' + req.body.email });
+});
+```
+
+### Bugs & Security Problems Found
+
+1. **Plaintext password comparison / unsafe storage assumption:** Queries `password: req.body.password` directly, assuming plaintext passwords are stored in the database instead of salted slow password hashes.
+2. **No input validation:** Trusts `req.body.email` and `req.body.password` without checking types, non-empty bounds, or email format (risking malformed queries or NoSQL operator injection if objects are passed).
+3. **No rate limiting:** Allows unlimited login attempts, enabling automated brute-force and credential-stuffing attacks.
+4. **Predictable user ID as auth cookie:** Stores raw `user._id` directly in the `auth` cookie, allowing attackers who learn or guess an ID to impersonate that user.
+5. **Missing cookie security flags:** Omits `HttpOnly` (exposes cookie to XSS), `Secure` (allows plaintext HTTP transmission), and `SameSite` (weakens CSRF protection).
+6. **No session expiry, rotation, or revocation:** Issues a permanent identifier with no server-side session record, expiration time, fresh token rotation on login, or logout invalidation.
+7. **Full database user object returned:** Sends `res.json({ ok: true, user })`, leaking internal fields such as password hashes, reset tokens, or private metadata.
+8. **Account/email enumeration:** Error messaging distinguishes password failure phrasing for submitted emails instead of returning a single generic message.
+9. **Reflected user-controlled email in error:** Concatenates `req.body.email` directly into the error string (`'Wrong password for ' + req.body.email`), reflecting untrusted input.
+10. **Missing HTTP `401` status on failure:** Calls `res.json(...)` with default HTTP `200 OK` on failed logins instead of `401 Unauthorized`.
+11. **Missing database error handling:** Has no `try/catch` around `db.users.findOne(...)`, risking unhandled promise rejections or leaked stack traces/internal errors.
+12. **Missing secure session verification on subsequent requests:** Setting a cookie alone provides no server-side session lookup, expiry check, or revocation check on protected routes.
+
+### Standalone Corrected Express Example
+
+```js
+import crypto from 'node:crypto';
+import bcrypt from 'bcrypt';
+import cookieParser from 'cookie-parser';
+import express from 'express';
+import rateLimit from 'express-rate-limit';
+import { z } from 'zod';
+
+const app = express();
+app.use(express.json({ limit: '4kb' }));
+app.use(cookieParser());
+
+const SESSION_COOKIE = 'session';
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const BCRYPT_COST = 12;
+
+// Generate a valid dummy hash once at startup using the same cost factor as
+// real user password hashes (avoids inventing/hardcoding a static hash literal).
+const DUMMY_HASH = await bcrypt.hash(
+  crypto.randomBytes(32).toString('base64url'),
+  BCRYPT_COST
+);
+
+const loginSchema = z.object({
+  email: z.string().trim().max(254).email(),
+  password: z.string().min(1).max(256),
+});
+
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { ok: false, error: 'Too many login attempts. Please try again later.' },
+});
+
+function sha256Hex(value) {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+app.post('/api/login', loginLimiter, async (req, res) => {
+  const parsed = loginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ ok: false, error: 'Invalid login request.' });
+  }
+
+  const normalizedEmail = parsed.data.email.toLowerCase();
+
+  try {
+    // Look up by validated email only; never query by raw password.
+    const user = await db.users.findOne({ email: normalizedEmail });
+
+    // Always run bcrypt.compare (using the startup dummy hash when absent)
+    // to reduce timing differences between existing and non-existing accounts.
+    const hashToCheck = user?.passwordHash ?? DUMMY_HASH;
+    const passwordOk = await bcrypt.compare(parsed.data.password, hashToCheck);
+
+    if (!user || !passwordOk) {
+      return res.status(401).json({ ok: false, error: 'Invalid email or password.' });
+    }
+
+    // Rotate the current browser session only: if a session cookie is already
+    // present AND belongs to the authenticated user, revoke it before issuing
+    // a new one. (Scoping by userId prevents revoking another user's session;
+    // other device sessions for the same user are intentionally left active.)
+    const existingToken = req.cookies?.[SESSION_COOKIE];
+    if (typeof existingToken === 'string' && existingToken.length >= 32) {
+      await db.sessions.updateOne(
+        { tokenHash: sha256Hex(existingToken), userId: user._id, revokedAt: null },
+        { $set: { revokedAt: new Date() } }
+      );
+    }
+
+    // Generate a fresh cryptographically random opaque token and store only
+    // its SHA-256 hash server-side with an expiry timestamp.
+    const rawToken = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = sha256Hex(rawToken);
+    const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+
+    await db.sessions.insertOne({
+      tokenHash,
+      userId: user._id,
+      createdAt: new Date(),
+      expiresAt,
+      revokedAt: null,
+    });
+
+    // Production MUST be served over HTTPS so Secure cookies are sent by browsers.
+    res.cookie(SESSION_COOKIE, rawToken, {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production',
+      sameSite: 'strict',
+      path: '/',
+      maxAge: SESSION_TTL_MS,
+    });
+
+    // Return only sanitized, non-sensitive user fields.
+    return res.status(200).json({
+      ok: true,
+      user: {
+        id: String(user._id),
+        email: user.email,
+        role: user.role,
+      },
+    });
+  } catch (err) {
+    console.error('[login] Unexpected error:', err instanceof Error ? err.name : 'unknown');
+    return res.status(500).json({ ok: false, error: 'Authentication is temporarily unavailable.' });
+  }
+});
+
+// Subsequent protected requests must verify the session server-side:
+async function requireAuth(req, res, next) {
+  const rawToken = req.cookies?.[SESSION_COOKIE];
+  if (typeof rawToken !== 'string' || rawToken.length < 32) {
+    return res.status(401).json({ ok: false, error: 'Authentication required.' });
+  }
+
+  try {
+    const session = await db.sessions.findOne({ tokenHash: sha256Hex(rawToken) });
+    if (!session || session.revokedAt || new Date(session.expiresAt) <= new Date()) {
+      return res.status(401).json({ ok: false, error: 'Authentication required.' });
+    }
+    req.session = session;
+    return next();
+  } catch {
+    return res.status(500).json({ ok: false, error: 'Authentication is temporarily unavailable.' });
+  }
+}
+```
+
+### How LeadDesk Implements These Protections (Next.js 16 + Supabase PostgreSQL)
+
+| Security Control | LeadDesk Implementation |
+|---|---|
+| **Password hashing & verification** | Colon-delimited `scrypt:<N>:<r>:<p>:<saltHex>:<keyHex>` in `ADMIN_PASSWORD_HASH`; bounded Node.js `crypto.scrypt` (`maxmem=128 MB`) + `timingSafeEqual` ([password.ts](file:///c:/Users/OMKAR%20ANDHALE/Downloads/leaddesk/leaddesk/src/lib/password.ts)). |
+| **Input validation & rate limiting** | Zod v4 `adminLoginSchema` ([validation.ts](file:///c:/Users/OMKAR%20ANDHALE/Downloads/leaddesk/leaddesk/src/lib/validation.ts)) + DB-backed `check_rate_limit()` (5 attempts / 15 min / HMAC-hashed IP, HTTP `429` + `Retry-After`). |
+| **Opaque session & cookies** | 32-byte random token stored only as SHA-256 hash in `admin_sessions`; `HttpOnly`, `SameSite=Strict`, `Path=/`, `Secure` in production ([auth.ts](file:///c:/Users/OMKAR%20ANDHALE/Downloads/leaddesk/leaddesk/src/lib/auth.ts)). |
+| **Expiry, revocation & CSRF** | DB-backed `expires_at` (`1–168h`), `revoked_at` on logout, throttled `last_seen_at`, mandatory server-side verification on `/api/admin/**` ([admin-auth-server.ts](file:///c:/Users/OMKAR%20ANDHALE/Downloads/leaddesk/leaddesk/src/lib/admin-auth-server.ts)), plus Origin/Referer + constant-time `x-csrf-token`. |
+| **Error handling & headers** | Generic `Invalid credentials.` on `401`, no internal/DB leaks, `Cache-Control: no-store`, `poweredByHeader: false`, and global security headers ([next.config.ts](file:///c:/Users/OMKAR%20ANDHALE/Downloads/leaddesk/leaddesk/next.config.ts)). |
 
 - **Status:** **Complete** (verified by `tests/unit/phase3-auth.test.ts` + live login verification + Phase 6 audit).
 
@@ -69,18 +231,29 @@ The original insecure login pattern evaluated during the assessment exhibits the
 
 ---
 
-## X1: SOP-07 — Daily Team Status Update (Team Communication SOP)
+## X1: SOP-07 — End-of-Day Team Status Update (Team Communication SOP)
 
-> **Important:** LeadDesk does **not** include an automatic Slack/Teams/WhatsApp team-channel posting integration. X1 is a **manual team communication SOP** supported by LeadDesk's CRM dashboard and daily summary API.
+> **Important:** LeadDesk does **not** include an automatic Slack/Teams/WhatsApp team-channel posting integration, and **no message is claimed to have been posted in any team channel**. X1 is a manual team communication SOP defined by the assessment.
 
 | Field | Specification |
 |---|---|
-| **Purpose** | Give the team a concise, factual daily snapshot of yesterday's lead inflow, follow-ups, qualified deals, and blockers. |
-| **Cadence** | Every working day at 9:30 AM IST (`Asia/Kolkata`). |
-| **Owner** | On-duty sales/ops coordinator (or intern). |
-| **Source of truth** | `GET`/`POST /api/cron/daily` summary JSON + `/admin` dashboard filtered by status (`new`, `contacted`, `qualified`, `lost`) + Supabase `webhook_events` (`status = dead_letter`). |
-| **Message template** | **Date (IST)** · **New leads created** (total + top budget tiers) · **Status transitions** (`new->contacted`, `contacted->qualified`, `lost`) · **Action needed** (uncontacted `new` leads >24h, flagged duplicate conflicts, or `dead_letter` webhooks) · **Blockers / Owner**. |
-| **Verification status** | **Partially Verified** — SOP is documented here and backed by live-verified API/UI data; no automated team-channel bot exists (manual team communication SOP). |
+| **Purpose** | Share a concise end-of-day progress, blocker, and next-step update in the team channel. |
+| **Cadence** | Every working day at **18:30 IST** (`Asia/Kolkata`). |
+| **Backup escalation rule** | If blocked for **more than 4 hours**, tag the **backup**, **not the founder**. |
+| **Owner** | Developer / intern assigned to LeadDesk. |
+| **Verification status** | **Partially Verified** — SOP format, 18:30 IST cadence, backup escalation rule, and verified-work example are documented here; no automated team-channel bot exists and no channel post is claimed to have occurred. |
+
+**Exact required message format:**
+
+```text
+Done: <max 3 items> | Blocked: <item or 'none'> | Next: <first task tomorrow> | Hours: <number>
+```
+
+**Example EOD update (based only on verified LeadDesk work; not claimed posted):**
+
+```text
+Done: Deployed LeadDesk to Vercel (a252b79), verified live webhook delivery (HTTP 200) and 5-min retry worker, verified GET /api/cron/daily auth (401/200) and Asia/Kolkata summary | Blocked: none | Next: Confirm first automatic Vercel Cron daily execution and commit updated docs | Hours: [actual hours]
+```
 
 ---
 
@@ -88,7 +261,7 @@ The original insecure login pattern evaluated during the assessment exhibits the
 
 ```mermaid
 flowchart LR
-  T["Trigger: Daily 09:00 IST (03:30 UTC) / Webhook every 1-5m"] --> S1["1. Scheduler calls /api/cron/daily or /api/cron/webhooks with CRON_SECRET"]
+  T["Trigger: Vercel Cron 03:30 UTC / cron-job.org every 5m"] --> S1["1. Scheduler calls /api/cron/daily or /api/cron/webhooks with CRON_SECRET"]
   S1 --> S2["2. Verify CRON_SECRET (constant-time)"]
   S2 -->|401/500| F1["Alert operator (cron auth/config issue)"]
   S2 -->|200| S3["3. Query get_daily_summary() IST OR claim_due_webhook_events()"]
@@ -101,9 +274,9 @@ flowchart LR
 
 | Aspect | Details |
 |---|---|
-| **Triggers** | **Event-driven:** `after()` best-effort webhook attempt immediately after a lead transitions to `qualified`. **Daily:** `03:30 UTC` (`09:00 AM IST`) → `GET /api/cron/daily`. **Periodic retry:** every `1–5 min` → `POST /api/cron/webhooks`. **Weekly:** Monday review of `dead_letter` backlog, duplicate conflict messages, and `cleanup_expired_security_records()`. |
+| **Triggers** | **Event-driven:** `after()` best-effort webhook attempt immediately after a lead transitions to `qualified`. **Daily (Vercel Cron):** `03:30 UTC` (`09:00 AM IST` window) → `GET /api/cron/daily`. **Periodic retry (cron-job.org):** every **5 minutes** → `POST /api/cron/webhooks`. **Weekly:** Monday review of `dead_letter` backlog, duplicate conflict messages, and `cleanup_expired_security_records()`. |
 | **Ordered steps** | 1. Scheduler invokes protected endpoint with `x-cron-secret` / `Authorization: Bearer`. 2. Endpoint verifies secret in constant time (`no-store`). 3. DB RPC executes atomically (`get_daily_summary` or `claim_due_webhook_events`). 4. Webhook worker resolves/pins DNS, sends signed JSON POST, caps response at 4 KB, and calls `record_webhook_attempt`. 5. Human reviews daily counts, uncontacted leads, conflicts, and any `dead_letter` events. |
-| **Tools** | Next.js Route Handlers, Supabase PostgreSQL RPCs, external scheduler (Vercel Cron / GitHub Actions), external webhook receiver (CRM/automation tool), team chat (manual SOP-07 update). |
+| **Tools** | Next.js Route Handlers, Supabase PostgreSQL RPCs, **Vercel Cron** (`GET /api/cron/daily`), **cron-job.org** (`POST /api/cron/webhooks`, every 5 minutes), external HTTPS webhook receiver, team chat (manual SOP-07 update). |
 | **Human checks** | Confirm `total_leads_created` looks sane, follow up on `new` leads >24h old, inspect cross-lead duplicate conflict flags inside the Lead Details drawer, and resolve any `dead_letter` events using [OPERATIONS.md](./OPERATIONS.md). |
 | **Failure detection** | Non-`200` HTTP status from cron scheduler alerts (`401` = bad secret, `500` = missing/short config, `503` = unconfigured/blocked webhook URL); `webhook_events.status = 'dead_letter'` and `webhook_attempts` error logs; stale `processing` locks (>300s) auto-reclaimed. |
 | **Verification status** | **Partially Verified** — Core endpoints, RPCs, retries, and runbook are implemented; live `POST /api/cron/webhooks` (running every 5 minutes), live webhook delivery (`HTTP 200`), and authorized/unauthenticated `GET /api/cron/daily` checks are verified. The **first automatic scheduled execution** of `GET /api/cron/daily` on Vercel Cron (`30 3 * * *` UTC) has not fired yet. |

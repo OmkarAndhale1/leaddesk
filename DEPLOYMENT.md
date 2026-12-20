@@ -52,17 +52,19 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 
 ---
 
-## 4. Vercel Deployment Preparation
+## 4. Vercel Deployment Steps (For Future Deployments / Fresh Copies)
 
-1. Push the reviewed `main` branch to GitHub (`git push origin main` — only when you are ready).
+LeadDesk is already deployed to Vercel at **`https://leaddesk-jet.vercel.app`**. Use these steps only when deploying a fresh copy or re-creating the project:
+
+1. Push the reviewed `main` branch to GitHub (`git push origin main`).
 2. Import the GitHub repository into **Vercel**:
    - **Framework Preset:** Next.js
    - **Root Directory:** *(leave blank if repo root matches `package.json`)*
    - **Build Command:** `npm run build`
    - **Install Command:** `npm install`
-3. Add all environment variables from Section 2 **before** triggering the first production build.
+3. Add all environment variables from Section 2 **before** triggering a new deployment.
 4. Notice: On Vercel, trusted proxy headers (`x-vercel-forwarded-for`, `x-real-ip`) are automatically populated at the edge, enabling accurate per-IP rate limiting (5 enquiries/hr, 5 logins/15m).
-5. Trigger deployment and verify:
+5. Verify after deployment:
    - `/` loads cleanly and returns the security headers from `next.config.ts`.
    - `/admin` redirects unauthenticated requests to `/admin/login`.
    - `/api/admin/leads` returns `401` when unauthenticated.
@@ -75,7 +77,7 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ### Option A: Vercel Cron (for `GET /api/cron/daily`)
 Vercel Cron automatically sends `GET` requests with `Authorization: Bearer <CRON_SECRET>` when `CRON_SECRET` is configured in Vercel Environment Variables.
 
-Example `vercel.json` *(add only when ready to deploy — note Hobby plans limit cron frequency to once per day)*:
+Active [vercel.json](./vercel.json) *(already committed and deployed — note Hobby plans limit cron frequency to once per day)*:
 
 ```json
 {
@@ -91,12 +93,15 @@ Example `vercel.json` *(add only when ready to deploy — note Hobby plans limit
 - `30 3 * * *` (03:30 UTC) equals **09:00 AM IST (`Asia/Kolkata`)** daily.
 - Do **not** append `?secret=...` to cron URLs; `/api/cron/daily` intentionally rejects query-string secrets.
 
-### Option B: External Scheduler / GitHub Actions (for `POST /api/cron/webhooks` every 1–5 min)
-Because `POST /api/cron/webhooks` should run every **1–5 minutes** for reliable webhook retries and crash recovery, use an external scheduler (e.g., cron-job.org, Upstash QStash, or GitHub Actions schedule) sending:
+### Option B: External Scheduler (cron-job.org — active for `POST /api/cron/webhooks` every 5 min)
+Because `POST /api/cron/webhooks` runs every **5 minutes** for reliable webhook retries and crash recovery, production uses **cron-job.org** sending:
 - **Method:** `POST`
-- **URL:** `https://<your-domain>/api/cron/webhooks`
+- **URL:** `https://leaddesk-jet.vercel.app/api/cron/webhooks` *(replace with your domain for a fresh copy)*
 - **Header:** `x-cron-secret: <CRON_SECRET>` *(or `Authorization: Bearer <CRON_SECRET>`)*
-- **Timeout:** at least `60s` (`maxDuration = 60` is configured on the route).
+- **Timeouts:**
+  - **cron-job.org configured timeout:** `30` seconds (free-tier maximum).
+  - **Webhook worker batch deadline:** `25` seconds (`WEBHOOK_BATCH_DEADLINE_MS`).
+  - **Vercel route `maxDuration`:** `60` seconds.
 
 ---
 
@@ -127,7 +132,7 @@ Because `POST /api/cron/webhooks` should run every **1–5 minutes** for reliabl
 - [ ] Admin cookie shows `HttpOnly`, `Secure`, `SameSite=Strict`, and `Path=/` in DevTools.
 - [ ] Unauthenticated `GET /api/admin/leads` and `POST /api/cron/webhooks` return `401`.
 - [ ] Security headers (`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, `Strict-Transport-Security`, `Content-Security-Policy`) are present and `X-Powered-By` is absent.
-- [ ] Run `npm audit` on a networked machine before launch and address any high/critical advisories.
+- [x] `npm audit --audit-level=high` ran on the current release and reported **0 vulnerabilities** — rerun before future releases or dependency updates.
 - [ ] Remember: `npm run build` outputs Google Font requests and requires network access during build.
 
 ---
