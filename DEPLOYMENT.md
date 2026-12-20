@@ -1,6 +1,6 @@
-# LeadDesk Deployment Preparation Guide
+# LeadDesk Deployment & Production Guide
 
-> **Status:** **Deployment has NOT been performed yet.** Follow this checklist when you are ready to push to GitHub, deploy to Vercel, and connect external schedulers and webhooks. Never commit `.env.local` or paste real secrets into GitHub, chat, or tickets.
+> **Status:** **Deployed and live in production** at **`https://leaddesk-jet.vercel.app`** (commit `a252b79`, Vercel Cron configured via [vercel.json](./vercel.json)). Production smoke checks, `GET /api/cron/daily` authentication/summary (`401` unauth / `200` auth), live webhook delivery (`HTTP 200`), and the 5-minute `POST /api/cron/webhooks` retry worker (`HTTP 200`) have been verified. The **first automatic scheduled execution** of `GET /api/cron/daily` will fire at the next `03:00–03:59 UTC` (`08:30–09:29 IST`) window. Never commit `.env.local` or paste real secrets into GitHub, chat, or tickets.
 
 ---
 

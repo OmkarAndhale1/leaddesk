@@ -184,14 +184,19 @@ npm run build     # Production Next.js build
 git diff --check  # Whitespace check
 ```
 
-Latest verification results (executed locally in Phase 6):
-- `npm test`: **5/5 test files, 60/60 tests passed** (`924ms`)
+Latest verification results:
+- `npm test`: **5/5 test files, 60/60 tests passed** (`3.27s`)
 - `npm run typecheck`: **passed** (exit `0`)
 - `npm run lint`: **passed** (exit `0`)
 - `npm run build`: **passed** (exit `0`, 14 routes compiled)
 - `git diff --check`: **passed** (exit `0`)
+- `npm audit --audit-level=high`: **passed** (`0 vulnerabilities`)
 
-Database integration tests run previously during Phase 1 (13 live PostgreSQL 17 suites) and Phase 2 (controlled live `POST /api/leads` + duplicate + invalid validation checks, followed by approved cleanup of all 12 synthetic rows) passed. Live external webhook delivery and live cron scheduling have **not** been executed yet.
+Database and production verification results:
+- **Live deployment:** Production is live at **`https://leaddesk-jet.vercel.app`** (commit `a252b79`, Vercel Cron configured in [vercel.json](./vercel.json)).
+- **Database integration tests:** Phase 1 (13 live PostgreSQL 17 suites) and Phase 2 controlled live `POST /api/leads` tests (valid `201`, duplicate `200`, invalid `400`, cleanup approved) passed.
+- **Webhook delivery & retry worker:** Verified live — `POST /api/cron/webhooks` runs every **5 minutes** (`HTTP 200`, `0` errors), and a `lead.qualified` event was delivered on attempt 1 (`HTTP 200`, `355 ms`).
+- **Daily cron endpoint:** Authentication and previous-day `Asia/Kolkata` summary verified live (`GET /api/cron/daily` returned `401` unauthenticated and `200` authorized). Vercel Cron is scheduled at `30 3 * * *` UTC (`09:00 AM IST` window); the **first automatic scheduled execution has not occurred yet**.
 
 ---
 
@@ -211,8 +216,7 @@ Database integration tests run previously during Phase 1 (13 live PostgreSQL 17 
 - **SameSite=Strict cross-site navigation:** Following a link to `/admin` directly from an external site will not send the session cookie on the initial cross-site GET, redirecting once to `/admin/login`. Navigating directly or refreshing works normally.
 - **Deferred webhook attempt count:** When the `25s` worker batch deadline is reached after claiming events, deferred events call `record_webhook_attempt(..., retryDelaySeconds: 5)` without making an HTTP call, which still consumes one of the 5 attempts. A dedicated `release_webhook_event` RPC would avoid this (not added to preserve frozen schema).
 - **Webhook retry details:** Only numeric `Retry-After` headers are parsed (HTTP-date falls back to DB exponential backoff). One DNS-resolved IP is pinned per batch rather than failing over across multiple A/AAAA records.
-- **Unscheduled maintenance & live integrations:** `cleanup_expired_security_records()` is ready in PostgreSQL but not scheduled. External cron triggering and live external HTTPS webhook delivery have not yet been executed in production.
-- **Offline dependency audit:** `npm audit` could not be executed in the offline sandbox environment.
+- **Unscheduled cleanup & first automatic daily run:** `cleanup_expired_security_records()` is ready in PostgreSQL but not scheduled. While webhook delivery (`HTTP 200`), the 5-minute webhook retry worker (`HTTP 200`), and `GET /api/cron/daily` auth/summary (`401`/`200`) are verified live, the **first automatic scheduled execution** of Vercel Cron (`30 3 * * *` UTC) has not fired yet.
 
 ---
 
