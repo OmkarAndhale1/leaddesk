@@ -9,14 +9,13 @@ const NO_STORE_HEADERS = {
 };
 
 /**
- * Secret-protected daily reporting endpoint.
- * Uses PostgreSQL `get_daily_summary(p_target_date)` in `Asia/Kolkata`
- * timezone (defaults to yesterday IST when no date is passed).
- *
- * Authentication: `x-cron-secret: <CRON_SECRET>` or
- * `Authorization: Bearer <CRON_SECRET>`.
+ * Shared handler for both `GET` (Vercel Cron default) and `POST` invocations.
+ * Never reads `CRON_SECRET` from query parameters; requires `x-cron-secret`
+ * or `Authorization: Bearer <CRON_SECRET>`.
  */
-export async function POST(request: Request): Promise<NextResponse> {
+async function handleDailySummaryRequest(
+  request: Request
+): Promise<NextResponse> {
   const auth = verifyCronRequest(request.headers);
   if (!auth.authorized) {
     return NextResponse.json(auth.body, {
@@ -26,18 +25,26 @@ export async function POST(request: Request): Promise<NextResponse> {
   }
 
   let rawBody: Record<string, unknown> = {};
-  const contentType = request.headers.get("content-type") ?? "";
-  if (contentType.toLowerCase().includes("application/json")) {
-    const parsedBody = await parseJsonWithSizeLimit(request, 1024, {
-      allowEmpty: true,
-    });
-    if (!parsedBody.ok) {
-      return NextResponse.json(
-        { error: parsedBody.error, code: parsedBody.code },
-        { status: parsedBody.status, headers: NO_STORE_HEADERS }
-      );
+  if (request.method === "GET") {
+    const url = new URL(request.url);
+    const dateParam = url.searchParams.get("date");
+    if (dateParam !== null) {
+      rawBody = { date: dateParam };
     }
-    rawBody = parsedBody.data;
+  } else {
+    const contentType = request.headers.get("content-type") ?? "";
+    if (contentType.toLowerCase().includes("application/json")) {
+      const parsedBody = await parseJsonWithSizeLimit(request, 1024, {
+        allowEmpty: true,
+      });
+      if (!parsedBody.ok) {
+        return NextResponse.json(
+          { error: parsedBody.error, code: parsedBody.code },
+          { status: parsedBody.status, headers: NO_STORE_HEADERS }
+        );
+      }
+      rawBody = parsedBody.data;
+    }
   }
 
   let supabase;
@@ -68,4 +75,20 @@ export async function POST(request: Request): Promise<NextResponse> {
     status: outcome.status,
     headers: NO_STORE_HEADERS,
   });
+}
+
+/**
+ * Secret-protected daily reporting endpoint (GET — compatible with Vercel Cron).
+ * Uses PostgreSQL `get_daily_summary(p_target_date)` in `Asia/Kolkata` timezone.
+ */
+export async function GET(request: Request): Promise<NextResponse> {
+  return handleDailySummaryRequest(request);
+}
+
+/**
+ * Secret-protected daily reporting endpoint (POST).
+ * Uses PostgreSQL `get_daily_summary(p_target_date)` in `Asia/Kolkata` timezone.
+ */
+export async function POST(request: Request): Promise<NextResponse> {
+  return handleDailySummaryRequest(request);
 }

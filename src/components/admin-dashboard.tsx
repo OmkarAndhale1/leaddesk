@@ -80,6 +80,7 @@ export function AdminDashboard({
   const [error, setError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [exportWarning, setExportWarning] = useState<string | null>(null);
 
   const [selectedLeadId, setSelectedLeadId] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -179,6 +180,7 @@ export function AdminDashboard({
   async function handleExportCsv() {
     setExporting(true);
     setExportError(null);
+    setExportWarning(null);
 
     try {
       const params = new URLSearchParams();
@@ -202,6 +204,14 @@ export function AdminDashboard({
         };
         setExportError(data.error ?? "Unable to export CSV right now.");
         return;
+      }
+
+      const truncated = response.headers.get("X-Export-Truncated") === "true";
+      const exportedCount = response.headers.get("X-Export-Row-Count");
+      if (truncated) {
+        setExportWarning(
+          `Export was capped at ${exportedCount ? Number(exportedCount).toLocaleString("en-IN") : "50,000"} rows. Narrow your search or filters to export remaining leads.`
+        );
       }
 
       const blob = await response.blob();
@@ -375,6 +385,26 @@ export function AdminDashboard({
         </header>
 
         <main className="mx-auto w-full max-w-7xl flex-1 space-y-6 px-4 py-6 sm:px-6 lg:px-8">
+          {exportWarning && (
+            <div
+              role="status"
+              className="flex items-start justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900"
+            >
+              <span className="inline-flex items-start gap-2">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
+                {exportWarning}
+              </span>
+              <button
+                type="button"
+                onClick={() => setExportWarning(null)}
+                aria-label="Dismiss warning"
+                className="text-amber-700 hover:text-amber-950"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
           {exportError && (
             <div
               role="alert"

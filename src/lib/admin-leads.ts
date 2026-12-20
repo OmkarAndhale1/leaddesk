@@ -171,11 +171,14 @@ export async function fetchAllFilteredLeadsForExport(
 ): Promise<{ leads: Lead[]; truncated: boolean }> {
   const batchSize = options.batchSize ?? EXPORT_BATCH_SIZE;
   const maxRows = options.maxRows ?? EXPORT_MAX_ROWS;
+  // Probe up to maxRows + 1 rows so we accurately detect genuine truncation
+  // without falsely flagging an export that contains exactly maxRows rows.
+  const probeLimit = maxRows + 1;
   const collected: Lead[] = [];
   let offset = 0;
 
-  while (collected.length < maxRows) {
-    const remaining = maxRows - collected.length;
+  while (collected.length < probeLimit) {
+    const remaining = probeLimit - collected.length;
     const take = Math.min(batchSize, remaining);
     const batch = await fetchBatch(offset, offset + take - 1);
 
@@ -191,8 +194,11 @@ export async function fetchAllFilteredLeadsForExport(
     }
   }
 
-  const truncated = collected.length >= maxRows;
-  return { leads: collected, truncated };
+  const truncated = collected.length > maxRows;
+  return {
+    leads: truncated ? collected.slice(0, maxRows) : collected,
+    truncated,
+  };
 }
 
 export async function exportFilteredLeadsFromSupabase(

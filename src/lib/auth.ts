@@ -20,6 +20,7 @@ export const MIN_SESSION_TTL_HOURS = 1;
 export const MAX_SESSION_TTL_HOURS = 168; // 7 days
 
 export const MAX_LOGIN_BODY_BYTES = 4 * 1024; // 4 KB
+export const SESSION_LAST_SEEN_THROTTLE_MS = 5 * 60 * 1000; // 5 minutes
 
 export interface AdminSessionRecord {
   id: string;
@@ -36,7 +37,7 @@ export interface AdminSessionRecord {
 export interface CookieOptions {
   httpOnly: boolean;
   secure: boolean;
-  sameSite: "lax";
+  sameSite: "strict";
   path: "/";
   maxAge: number;
 }
@@ -90,7 +91,7 @@ export function getSessionCookieOptions(
   return {
     httpOnly: true,
     secure: env === "production",
-    sameSite: "lax",
+    sameSite: "strict",
     path: "/",
     maxAge: Math.max(0, Math.floor(maxAgeSeconds)),
   };
@@ -100,6 +101,21 @@ export function getClearSessionCookieOptions(
   nodeEnvOverride?: string
 ): CookieOptions {
   return getSessionCookieOptions(0, nodeEnvOverride);
+}
+
+/**
+ * Checks whether a candidate opaque session token matches the expected length
+ * and base64url alphabet before hashing or querying `admin_sessions`.
+ */
+export function isValidSessionTokenFormat(
+  value: string | null | undefined
+): value is string {
+  if (!value) return false;
+  return (
+    value.length >= 20 &&
+    value.length <= 256 &&
+    /^[A-Za-z0-9_-]+$/.test(value)
+  );
 }
 
 /**
@@ -125,17 +141,30 @@ export function extractSessionTokenFromCookieHeader(
       return null;
     }
 
-    if (
-      decoded.length < 20 ||
-      decoded.length > 256 ||
-      !/^[A-Za-z0-9_-]+$/.test(decoded)
-    ) {
+    if (!isValidSessionTokenFormat(decoded)) {
       return null;
     }
     return decoded;
   }
 
   return null;
+}
+
+/**
+ * Returns true only for exact `localhost` or `127.0.0.1` hostnames (with an
+ * optional valid port). Rejects prefix spoofing such as `localhost.attacker.com`.
+ */
+function isExactLocalHost(rawHost: string): boolean {
+  try {
+    const parsed = new URL(`http://${rawHost}`);
+    if (parsed.username || parsed.password || parsed.pathname !== "/") {
+      return false;
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    return hostname === "localhost" || hostname === "127.0.0.1";
+  } catch {
+    return false;
+  }
 }
 
 function safeOriginFromUrl(raw: string | null | undefined): string | null {
@@ -186,10 +215,7 @@ export function verifySameOrigin(
     const protoHeader = headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
     if (env === "production") {
       allowedOrigins.add(`https://${host}`);
-      if (protoHeader === "http" && host.startsWith("127.0.0.1")) {
-        allowedOrigins.add(`http://${host}`);
-      }
-      if (protoHeader === "http" && host.startsWith("localhost")) {
+      if (protoHeader === "http" && isExactLocalHost(host)) {
         allowedOrigins.add(`http://${host}`);
       }
     } else {
@@ -426,8 +452,15 @@ export async function verifyAdminSessionToken(
     return { valid: false, reason: "expired_session" };
   }
 
-  // Best-effort activity update; never fail auth on telemetry update error.
-  await deps.touchSessionLastSeen(session.id).catch(() => undefined);
+  // Throttle activity telemetry updates to avoid write amplification on every
+  // authenticated request (only write when stale by > 5 minutes).
+  const lastSeenMs = Date.parse(session.last_seen_at);
+  if (
+    !Number.isFinite(lastSeenMs) ||
+    now - lastSeenMs > SESSION_LAST_SEEN_THROTTLE_MS
+  ) {
+    await deps.touchSessionLastSeen(session.id).catch(() => undefined);
+  }
 
   return { valid: true, session };
 }

@@ -9,7 +9,7 @@ This guide is written for **non-developers** (operations staff, founders, or eva
 LeadDesk has two automated backend workflows:
 
 1. **Qualified Lead Webhook** — When an admin marks a lead as **Qualified**, LeadDesk saves a notification event (`lead.qualified`) inside the database in the same step. That notification is sent to your external CRM, Slack/Zapier webhook, or automation tool as a JSON `POST` request.
-2. **Daily Summary Report** — A protected report endpoint (`POST /api/cron/daily`) that summarizes **yesterday's** leads and status changes in **India Standard Time (`Asia/Kolkata`)**.
+2. **Daily Summary Report** — A protected report endpoint (`GET` or `POST /api/cron/daily`) that summarizes **yesterday's** leads and status changes in **India Standard Time (`Asia/Kolkata`)**.
 
 > **Important:** After a lead is qualified, LeadDesk attempts an **immediate best-effort delivery** right after saving the status. **Scheduled retries and daily reports do NOT run automatically until you configure an external scheduler** (such as Vercel Cron, GitHub Actions, or an uptime/cron service) to call the protected endpoints below.
 
@@ -23,7 +23,7 @@ Set these in **`.env.local`** for local testing or in **Vercel → Project Setti
 |---|---|---|
 | `QUALIFIED_WEBHOOK_URL` | The external HTTPS address that receives qualified lead notifications. | Must use **HTTPS** in production (cannot point to `localhost` or private IP addresses). |
 | `QUALIFIED_WEBHOOK_SECRET` | Optional shared signing key so the receiving system can verify the message genuinely came from LeadDesk. | Generate a random 32-byte hex string. Never paste into email or GitHub. |
-| `CRON_SECRET` | Private password protecting `POST /api/cron/daily` and `POST /api/cron/webhooks`. | Required. Generate a separate random 32-byte hex string. |
+| `CRON_SECRET` | Private password protecting `GET`/`POST /api/cron/daily` and `POST /api/cron/webhooks`. | Required. Generate a separate random 32-byte hex string. |
 
 To generate a strong random secret (ask a developer or run locally in a terminal):
 
@@ -75,7 +75,7 @@ A **`dead_letter`** event did **not** lose your lead — the lead is still safel
 
 ---
 
-## 5. Daily summary report (`POST /api/cron/daily`)
+## 5. Daily summary report (`GET` / `POST /api/cron/daily`)
 
 Returns **yesterday's** summary in **`Asia/Kolkata` (IST)** timezone:
 - Total new leads created (`total_leads_created`)
@@ -103,7 +103,7 @@ curl.exe -X POST "<APP_URL>/api/cron/daily" `
 - Missing or wrong `CRON_SECRET` returns HTTP **`401 Unauthorized`**.
 - Invalid calendar dates (such as `2026-02-31`) return HTTP **`400`**.
 
-To run it automatically every morning at **9:00 AM IST** (`03:30 UTC`), configure your scheduler to send `POST <APP_URL>/api/cron/daily` with `x-cron-secret` at cron schedule `30 3 * * *`.
+To run it automatically every morning at **9:00 AM IST** (`03:30 UTC`), configure your scheduler to send `GET` or `POST <APP_URL>/api/cron/daily` with `Authorization: Bearer` or `x-cron-secret` at cron schedule `30 3 * * *`.
 
 ---
 

@@ -24,6 +24,42 @@ function isUnsetOrPlaceholder(value: string | undefined): boolean {
 }
 
 /**
+ * Validates `SUPABASE_URL`, requiring HTTPS in production except for exact
+ * `localhost` or `127.0.0.1` local development targets.
+ */
+export function validateSupabaseAdminUrl(
+  rawUrl: string | undefined,
+  nodeEnvOverride?: string
+): URL {
+  if (isUnsetOrPlaceholder(rawUrl)) {
+    throw new ServerConfigError("Server database configuration is incomplete.");
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl!.trim());
+  } catch {
+    throw new ServerConfigError("SUPABASE_URL is not a valid URL.");
+  }
+
+  const env = nodeEnvOverride ?? process.env.NODE_ENV;
+  const hostname = parsedUrl.hostname.toLowerCase();
+  const isLocalHost = hostname === "localhost" || hostname === "127.0.0.1";
+
+  if (env === "production") {
+    if (parsedUrl.protocol !== "https:" && !(parsedUrl.protocol === "http:" && isLocalHost)) {
+      throw new ServerConfigError(
+        "SUPABASE_URL must use HTTPS in production."
+      );
+    }
+  } else if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+    throw new ServerConfigError("SUPABASE_URL must use http or https.");
+  }
+
+  return parsedUrl;
+}
+
+/**
  * Returns a server-only Supabase client authenticated with the service_role /
  * secret key. Because all LeadDesk tables use deny-by-default RLS with client
  * role grants revoked, this client must NEVER be imported into browser code.
@@ -42,24 +78,15 @@ export function getSupabaseAdminClient(): SupabaseClient {
   const supabaseUrl = process.env.SUPABASE_URL?.trim();
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
 
-  if (isUnsetOrPlaceholder(supabaseUrl) || isUnsetOrPlaceholder(serviceRoleKey)) {
+  if (isUnsetOrPlaceholder(serviceRoleKey)) {
     throw new ServerConfigError(
       "Server database configuration is incomplete."
     );
   }
 
-  let parsedUrl: URL;
-  try {
-    parsedUrl = new URL(supabaseUrl!);
-  } catch {
-    throw new ServerConfigError("SUPABASE_URL is not a valid URL.");
-  }
+  const parsedUrl = validateSupabaseAdminUrl(supabaseUrl);
 
-  if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
-    throw new ServerConfigError("SUPABASE_URL must use http or https.");
-  }
-
-  cachedClient = createClient(supabaseUrl!, serviceRoleKey!, {
+  cachedClient = createClient(parsedUrl.toString(), serviceRoleKey!, {
     auth: {
       persistSession: false,
       autoRefreshToken: false,

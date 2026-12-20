@@ -529,4 +529,107 @@ describe("Phase 5: cron auth, empty JSON body & daily summary (A6)", () => {
     expect(JSON.stringify(dbFail.body)).not.toContain("postgres");
     errSpy.mockRestore();
   });
+
+  it("supports GET and POST on /api/cron/daily with identical secret protection", async () => {
+    const prevSecret = process.env.CRON_SECRET;
+    process.env.CRON_SECRET = TEST_CRON_SECRET;
+    const validSummary = {
+      date: "2026-12-18",
+      timezone: "Asia/Kolkata" as const,
+      window_start: "2026-12-17T18:30:00.000Z",
+      window_end: "2026-12-18T18:30:00.000Z",
+      total_leads_created: 1,
+      leads_by_status: { new: 1, contacted: 0, qualified: 0, lost: 0 },
+      leads_by_budget: {
+        under_50k: 0,
+        "50k_to_2l": 1,
+        "2l_to_5l": 0,
+        "5l_to_10l": 0,
+        above_10l: 0,
+      },
+      status_transitions: {
+        total: 0,
+        by_to_status: { new: 0, contacted: 0, qualified: 0, lost: 0 },
+        by_pair: {},
+      },
+    };
+    const supabaseAdmin = await import("@/lib/supabase-admin");
+    const rpcSpy = vi.fn(async () => ({ data: validSummary, error: null }));
+    const clientSpy = vi
+      .spyOn(supabaseAdmin, "getSupabaseAdminClient")
+      .mockReturnValue({ rpc: rpcSpy } as unknown as ReturnType<
+        typeof supabaseAdmin.getSupabaseAdminClient
+      >);
+
+    try {
+      const route = await import("@/app/api/cron/daily/route");
+
+      // Missing header on GET -> 401
+      const unauthGet = await route.GET(
+        new Request("http://localhost/api/cron/daily")
+      );
+      expect(unauthGet.status).toBe(401);
+      expect(unauthGet.headers.get("Cache-Control")).toBe("no-store");
+
+      // Query-string secret must NOT be accepted on GET -> 401
+      const querySecretGet = await route.GET(
+        new Request(
+          `http://localhost/api/cron/daily?secret=${encodeURIComponent(TEST_CRON_SECRET)}`
+        )
+      );
+      expect(querySecretGet.status).toBe(401);
+
+      // Missing header on POST -> 401
+      const unauthPost = await route.POST(
+        new Request("http://localhost/api/cron/daily", { method: "POST" })
+      );
+      expect(unauthPost.status).toBe(401);
+      expect(unauthPost.headers.get("Cache-Control")).toBe("no-store");
+
+      // Authorized GET with invalid date -> 400
+      const badDateGet = await route.GET(
+        new Request("http://localhost/api/cron/daily?date=2026-02-31", {
+          headers: { authorization: `Bearer ${TEST_CRON_SECRET}` },
+        })
+      );
+      expect(badDateGet.status).toBe(400);
+      expect(badDateGet.headers.get("Cache-Control")).toBe("no-store");
+
+      // Authorized GET with valid date -> 200 and passes date to RPC
+      const okGet = await route.GET(
+        new Request("http://localhost/api/cron/daily?date=2026-12-18", {
+          headers: { authorization: `Bearer ${TEST_CRON_SECRET}` },
+        })
+      );
+      expect(okGet.status).toBe(200);
+      expect(okGet.headers.get("Cache-Control")).toBe("no-store");
+      expect(rpcSpy).toHaveBeenLastCalledWith("get_daily_summary", {
+        p_target_date: "2026-12-18",
+      });
+
+      // Authorized POST with empty JSON body -> 200 (defaults to null / yesterday IST)
+      const okPost = await route.POST(
+        new Request("http://localhost/api/cron/daily", {
+          method: "POST",
+          headers: {
+            "x-cron-secret": TEST_CRON_SECRET,
+            "content-type": "application/json",
+          },
+          body: "",
+        })
+      );
+      expect(okPost.status).toBe(200);
+      expect(okPost.headers.get("Cache-Control")).toBe("no-store");
+      expect(rpcSpy).toHaveBeenLastCalledWith("get_daily_summary", {
+        p_target_date: null,
+      });
+    } finally {
+      clientSpy.mockRestore();
+      if (prevSecret === undefined) {
+        delete process.env.CRON_SECRET;
+      } else {
+        process.env.CRON_SECRET = prevSecret;
+      }
+    }
+  });
 });

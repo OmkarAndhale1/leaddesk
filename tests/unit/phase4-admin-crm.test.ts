@@ -153,4 +153,31 @@ describe("Phase 4: search sanitization, query validation & full export batching"
     expect(result.truncated).toBe(false);
     expect(fetchBatch).toHaveBeenCalledTimes(3);
   });
+
+  it("reports truncated accurately at the exact 50,000-row boundary (S7)", async () => {
+    const exactMax = 50_000;
+    const baseLead = makeLead();
+    const makeSlice = (total: number) =>
+      vi.fn(async (from: number, to: number) => {
+        if (from >= total) return [];
+        const end = Math.min(to + 1, total);
+        return Array.from({ length: end - from }, () => baseLead);
+      });
+
+    // Exactly 50,000 rows -> NOT truncated
+    const exactResult = await fetchAllFilteredLeadsForExport(
+      makeSlice(exactMax),
+      { batchSize: 10_000, maxRows: exactMax }
+    );
+    expect(exactResult.leads.length).toBe(exactMax);
+    expect(exactResult.truncated).toBe(false);
+
+    // 50,001 rows -> truncated at 50,000 rows
+    const overResult = await fetchAllFilteredLeadsForExport(
+      makeSlice(exactMax + 1),
+      { batchSize: 10_000, maxRows: exactMax }
+    );
+    expect(overResult.leads.length).toBe(exactMax);
+    expect(overResult.truncated).toBe(true);
+  });
 });

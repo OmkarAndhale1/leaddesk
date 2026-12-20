@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import {
   ADMIN_SESSION_COOKIE_NAME,
   authorizeAdminRequest,
+  isValidSessionTokenFormat,
   verifyAdminSessionToken,
   type AdminAuthDeps,
   type AdminSessionRecord,
@@ -160,7 +161,7 @@ export async function requireAdminApiAuth(
 export async function getActiveServerAdminSession(): Promise<AdminSessionRecord | null> {
   const cookieStore = await cookies();
   const rawToken = cookieStore.get(ADMIN_SESSION_COOKIE_NAME)?.value ?? null;
-  if (!rawToken) return null;
+  if (!isValidSessionTokenFormat(rawToken)) return null;
 
   try {
     const deps = createSupabaseAuthDeps();

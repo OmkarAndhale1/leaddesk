@@ -8,13 +8,16 @@ import {
   getClearSessionCookieOptions,
   getSessionCookieOptions,
   getSessionTtlHours,
+  isValidSessionTokenFormat,
   processAdminLogout,
+  SESSION_LAST_SEEN_THROTTLE_MS,
   verifyAdminSessionToken,
   verifySameOrigin,
   type AdminAuthDeps,
   type AdminSessionRecord,
 } from "@/lib/auth";
 import { hashPassword, sha256Hex } from "@/lib/password";
+import { validateSupabaseAdminUrl } from "@/lib/supabase-admin";
 
 const TEST_PASSWORD = "Admin!Strong#Password2026";
 const TEST_IP_SECRET = "phase3-test-ip-hmac-secret-32bytes";
@@ -111,12 +114,12 @@ describe("Phase 3: admin authentication, sessions, and CSRF", () => {
     expect(store.has(rawToken)).toBe(false);
   });
 
-  it("sets strict cookie attributes (HttpOnly, SameSite=Lax, Path=/, Secure in prod)", () => {
+  it("sets strict cookie attributes (HttpOnly, SameSite=Strict, Path=/, Secure in prod)", () => {
     const prod = getSessionCookieOptions(86400, "production");
     expect(prod).toEqual({
       httpOnly: true,
       secure: true,
-      sameSite: "lax",
+      sameSite: "strict",
       path: "/",
       maxAge: 86400,
     });
@@ -124,11 +127,12 @@ describe("Phase 3: admin authentication, sessions, and CSRF", () => {
     const dev = getSessionCookieOptions(3600, "development");
     expect(dev.secure).toBe(false);
     expect(dev.httpOnly).toBe(true);
-    expect(dev.sameSite).toBe("lax");
+    expect(dev.sameSite).toBe("strict");
 
     const cleared = getClearSessionCookieOptions("production");
     expect(cleared.maxAge).toBe(0);
     expect(cleared.secure).toBe(true);
+    expect(cleared.sameSite).toBe("strict");
 
     expect(getSessionTtlHours("48")).toBe(48);
     expect(getSessionTtlHours("999")).toBe(168);
@@ -329,5 +333,106 @@ describe("Phase 3: admin authentication, sessions, and CSRF", () => {
         `${ADMIN_SESSION_COOKIE_NAME}=bad!chars!here!1234567890`
       )
     ).toBeNull();
+    expect(isValidSessionTokenFormat(good)).toBe(true);
+    expect(isValidSessionTokenFormat("short")).toBe(false);
+    expect(isValidSessionTokenFormat("bad!chars!here!1234567890")).toBe(false);
+    expect(isValidSessionTokenFormat(null)).toBe(false);
+  });
+
+  it("rejects localhost/127.0.0.1 prefix spoofing in verifySameOrigin (S2)", () => {
+    // Prefix-spoofed hostnames MUST be rejected over http in production
+    expect(
+      verifySameOrigin(
+        new Headers({
+          origin: "http://localhost.attacker.com",
+          host: "localhost.attacker.com",
+          "x-forwarded-proto": "http",
+        }),
+        undefined,
+        "production"
+      )
+    ).toBe(false);
+    expect(
+      verifySameOrigin(
+        new Headers({
+          origin: "http://127.0.0.1.attacker.com",
+          host: "127.0.0.1.attacker.com",
+          "x-forwarded-proto": "http",
+        }),
+        undefined,
+        "production"
+      )
+    ).toBe(false);
+    // Exact local hosts remain permitted for local production-mode testing
+    expect(
+      verifySameOrigin(
+        new Headers({
+          origin: "http://localhost:3000",
+          host: "localhost:3000",
+          "x-forwarded-proto": "http",
+        }),
+        undefined,
+        "production"
+      )
+    ).toBe(true);
+    expect(
+      verifySameOrigin(
+        new Headers({
+          origin: "http://127.0.0.1:3000",
+          host: "127.0.0.1:3000",
+          "x-forwarded-proto": "http",
+        }),
+        undefined,
+        "production"
+      )
+    ).toBe(true);
+  });
+
+  it("enforces HTTPS for SUPABASE_URL in production except exact local hosts (S4)", () => {
+    expect(
+      validateSupabaseAdminUrl("https://example.supabase.co", "production").protocol
+    ).toBe("https:");
+    expect(
+      validateSupabaseAdminUrl("http://localhost:54321", "production").hostname
+    ).toBe("localhost");
+    expect(
+      validateSupabaseAdminUrl("http://127.0.0.1:54321", "production").hostname
+    ).toBe("127.0.0.1");
+    expect(() =>
+      validateSupabaseAdminUrl("http://example.supabase.co", "production")
+    ).toThrow();
+    expect(() =>
+      validateSupabaseAdminUrl("http://localhost.attacker.com", "production")
+    ).toThrow();
+    expect(() =>
+      validateSupabaseAdminUrl("ftp://example.supabase.co", "development")
+    ).toThrow();
+  });
+
+  it("throttles touchSessionLastSeen updates to at most once per 5 minutes (S5)", async () => {
+    const touchSpy = vi.fn(async () => undefined);
+    const { deps, nowRef } = createInMemoryDeps({
+      touchSessionLastSeen: touchSpy,
+    });
+    const login = await authenticateAdminLogin(
+      { password: TEST_PASSWORD },
+      makeOriginHeaders(),
+      deps
+    );
+    const token = login.sessionCookie!.value;
+
+    // Fresh session (<5 min): should NOT trigger DB write
+    await verifyAdminSessionToken(token, deps);
+    expect(touchSpy).toHaveBeenCalledTimes(0);
+
+    // Advance 4 minutes: still throttled
+    nowRef.value += 4 * 60 * 1000;
+    await verifyAdminSessionToken(token, deps);
+    expect(touchSpy).toHaveBeenCalledTimes(0);
+
+    // Advance past 5-minute threshold: triggers single DB write
+    nowRef.value += SESSION_LAST_SEEN_THROTTLE_MS;
+    await verifyAdminSessionToken(token, deps);
+    expect(touchSpy).toHaveBeenCalledTimes(1);
   });
 });
